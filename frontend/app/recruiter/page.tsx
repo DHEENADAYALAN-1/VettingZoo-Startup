@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import axios from "axios";
 import { supabase } from "@/lib/supabaseClient";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import Arena from "./Arena";
 import EvidenceChips from "../components/EvidenceChips";
 import {
@@ -166,6 +167,16 @@ export default function RecruiterPage() {
           <p className="text-white/50 leading-7 mb-8">
             Upload resumes and compare candidates against job descriptions.
           </p>
+
+          <Link
+            href="/recruiter/candidates"
+            className="mb-8 block rounded-2xl border border-sky-300/40 bg-sky-300/10 p-5 hover:bg-sky-300/20 transition"
+          >
+            <span className="block font-semibold text-sky-200">New: Candidates</span>
+            <span className="mt-1 block text-sm leading-6 text-white/60">
+              Create profiles, match them to a job and run a first screening.
+            </span>
+          </Link>
 
           <div className="border border-dashed border-sky-300/20 rounded-2xl p-8 text-center bg-white/[0.04]">
             <UploadCloud className="mx-auto text-sky-300 mb-4" size={48} />

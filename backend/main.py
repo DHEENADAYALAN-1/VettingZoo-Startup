@@ -4,7 +4,10 @@ import os
 import re
 import time
 import tempfile
+from typing import Literal
 from dotenv import load_dotenv
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 import google.generativeai as genai
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -12,6 +15,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 from resume_parser import extract_text_from_pdf
 from skill_extractor import extract_skills, SKILLS, _normalize, _contains
+import candidate_ai
 
 app = FastAPI(title="Vetting Zoo Backend")
 
@@ -60,7 +64,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
 
-GEMINI_MODELS = [m for m in [os.getenv("GEMINI_MODEL"), "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"] if m]
+GEMINI_MODELS = [m for m in [os.getenv("GEMINI_MODEL"), "gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-flash-latest"] if m]
 _working_model = None
 
 
@@ -80,7 +84,8 @@ def discover_models():
     return flash or names
 
 
-def call_gemini(prompt: str, errors: dict = None, budget: float = 15.0) -> str:
+def call_gemini(prompt: str, errors: dict = None, budget: float = 15.0,
+                json_mode: bool = False) -> str:
     """Try models within a strict time budget. After a total failure, skip Gemini for 5 minutes
     so analyses stay fast instead of waiting on a broken AI call every time."""
     global _working_model, _cooldown_until
@@ -93,15 +98,20 @@ def call_gemini(prompt: str, errors: dict = None, budget: float = 15.0) -> str:
     deadline = time.time() + (budget if not diagnostic else 30.0)
     tried = []
     fatal = False
+    rate_limited = False
+    # structured answers are longer, so they get more time than a short summary
+    options = {**CALL_OPTIONS, "timeout": 15} if json_mode else CALL_OPTIONS
+    config = {"response_mime_type": "application/json", "temperature": 0} if json_mode else None
 
     def attempt(name):
-        nonlocal fatal
+        nonlocal fatal, rate_limited
         global _working_model
         if name in tried or fatal or time.time() > deadline:
             return None
         tried.append(name)
         try:
-            text = genai.GenerativeModel(name).generate_content(prompt, request_options=CALL_OPTIONS).text
+            text = genai.GenerativeModel(name).generate_content(
+                prompt, generation_config=config, request_options=options).text
             _working_model = name
             return text
         except Exception as e:
@@ -109,6 +119,7 @@ def call_gemini(prompt: str, errors: dict = None, budget: float = 15.0) -> str:
             errors[name] = msg[:160]
             if any(k in msg for k in ("403", "429", "API key", "quota", "PERMISSION")):
                 fatal = True  # a key or quota problem will fail on every model
+                rate_limited = "429" in msg
             return None
 
     for name in ([_working_model] if _working_model else []) + GEMINI_MODELS:
@@ -120,7 +131,7 @@ def call_gemini(prompt: str, errors: dict = None, budget: float = 15.0) -> str:
             text = attempt(name)
             if text:
                 return text
-    _cooldown_until = time.time() + 300
+    _cooldown_until = time.time() + (60 if rate_limited else 300)
     raise RuntimeError("No Gemini model answered")
 
 
@@ -393,3 +404,84 @@ async def analyze_multiple_resumes(
         "rankings": ranked_results,
         "skipped": skipped,
     }
+
+
+# ---------- candidate profiles, matching and screening ----------
+# These endpoints store nothing. The website saves profiles in the recruiter's own account.
+
+def ask_ai(prompt: str) -> str:
+    return call_gemini(prompt, budget=40.0, json_mode=True)
+
+
+class Requirement(BaseModel):
+    text: str = Field(min_length=1, max_length=200)
+    must_have: bool = True
+
+
+class JobInput(BaseModel):
+    job_description: str = Field(min_length=1, max_length=20000)
+
+
+class MatchInput(BaseModel):
+    profile: dict
+    resume_text: str = Field(min_length=1, max_length=100000)
+    requirements: list[Requirement] = Field(min_length=1, max_length=20)
+
+
+class Check(BaseModel):
+    requirement: str = Field(max_length=200)
+    must_have: bool
+    status: Literal["met", "partial", "missing"]
+    quote: str = Field("", max_length=300)
+    note: str = Field("", max_length=300)
+
+
+class MatchResult(BaseModel):
+    score: int = Field(ge=0, le=100)
+    checks: list[Check] = Field(min_length=1, max_length=20)
+    source: Literal["gemini", "rules"]
+
+
+class ScreenRules(BaseModel):
+    min_score: int = Field(60, ge=0, le=100)
+    min_years: float = Field(0, ge=0, le=40)
+    require_must_haves: bool = True
+
+
+class ScreenInput(BaseModel):
+    match: MatchResult
+    years_experience: float | None = None
+    job_title: str = Field("", max_length=200)
+    rules: ScreenRules = ScreenRules()
+
+
+@app.post("/parse-resume")
+async def parse_resume(resume: UploadFile = File(...)):
+    """Turn one PDF resume into a candidate profile."""
+    text = await read_resume_text(resume)
+    profile = await run_in_threadpool(candidate_ai.parse_profile, text, ask_ai)
+    return {"filename": resume.filename, "profile": profile, "resume_text": text[:100000]}
+
+
+@app.post("/job-requirements")
+def job_requirements(body: JobInput):
+    """Break a job description into a checklist the recruiter can edit."""
+    if not body.job_description.strip():
+        raise HTTPException(status_code=400, detail="Please paste a job description.")
+    return candidate_ai.read_job(body.job_description, ask_ai)
+
+
+@app.post("/match-candidate")
+def match_candidate(body: MatchInput):
+    """Check one candidate against the checklist, with proof from the resume for each point."""
+    return candidate_ai.match_candidate(
+        body.profile, body.resume_text, [r.model_dump() for r in body.requirements], ask_ai)
+
+
+@app.post("/screen-candidate")
+def screen_candidate(body: ScreenInput):
+    """Suggest a first-round result from the recruiter's own rules, plus questions to ask."""
+    match = body.match.model_dump()
+    decision, reasons = candidate_ai.screen_decision(match, body.years_experience, body.rules.model_dump())
+    questions, source = candidate_ai.screening_questions(match, body.job_title, ask_ai)
+    return {"decision": decision, "reasons": reasons, "questions": questions, "source": source}
